@@ -14,20 +14,18 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      # ✅ استخدام v6 وفرض Gradle 8.7
+      # ✅ تثبيت Gradle 8.7 قسرًا (لأن AGP 8.5.0 لا يعمل مع Gradle 9.x)
       - name: Setup Gradle 8.7
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
+      # ✅ التحقق من إصدار Gradle (يجب أن يظهر 8.7 في السجل)
       - name: Verify Gradle version
         run: gradle --version
 
@@ -46,6 +44,12 @@ jobs:
             exit 1
           fi
 
+      # ✅ قبول تراخيص SDK المثبت مسبقًا (خطوة وقائية سريعة)
+      - name: Accept Android SDK licenses
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+
+      # ✅ البناء مباشرة باستخدام Gradle، بدون Wrapper وبدون تثبيت SDK
       - name: Build Debug APK
         working-directory: ${{ steps.locate.outputs.root }}
         run: gradle assembleDebug --stacktrace

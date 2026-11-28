@@ -19,15 +19,10 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      # ✅ تثبيت Gradle 8.7 قسرًا (لأن AGP 8.5.0 لا يعمل مع Gradle 9.x)
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
-
-      # ✅ التحقق من إصدار Gradle (يجب أن يظهر 8.7 في السجل)
-      - name: Verify Gradle version
-        run: gradle --version
 
       - name: Extract project zip
         run: unzip -q VideoDownloader.zip -d extracted
@@ -44,17 +39,38 @@ jobs:
             exit 1
           fi
 
-      # ✅ قبول تراخيص SDK المثبت مسبقًا (خطوة وقائية سريعة)
-      - name: Accept Android SDK licenses
+      # ✅ إزالة كتلة splits تلقائيًا (قد تتعارض مع abiFilters)
+      - name: Remove splits block from app build.gradle
+        working-directory: ${{ steps.locate.outputs.root }}
         run: |
-          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+          python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("app/build.gradle.kts")
+          text = p.read_text()
+          # حذف كتلة splits { ... } بالكامل (مع التعشيش)
+          pattern = re.compile(r'\n\s*splits\s*\{.*?\n\s*\}\s*\n', re.DOTALL)
+          new_text, n = pattern.subn('\n', text, count=1)
+          if n:
+              print("Removed splits block.")
+              p.write_text(new_text)
+          else:
+              print("No splits block found (or already removed).")
+          PY
 
-      # ✅ البناء مباشرة باستخدام Gradle، بدون Wrapper وبدون تثبيت SDK
       - name: Build Debug APK
         working-directory: ${{ steps.locate.outputs.root }}
-        run: gradle assembleDebug --stacktrace
+        run: gradle assembleDebug --stacktrace --info 2>&1 | tee build.log
+
+      - name: Upload build log (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ steps.locate.outputs.root }}/build.log
+          if-no-files-found: ignore
 
       - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: apk-debug

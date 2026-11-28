@@ -1,8 +1,9 @@
-name: Build APK
+name: Diagnose and Build APK
 
 on:
   push:
-    branches: [ main ]
+    branches:
+      - main
   workflow_dispatch:
 
 jobs:
@@ -10,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
@@ -19,43 +20,128 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Gradle 8.7
+      - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Extract project zip
-        run: unzip -q VideoDownloader.zip -d extracted
-
-      - name: Locate project root
-        id: locate
-        shell: bash
+      - name: Extract project ZIP
         run: |
-          if [ -f "extracted/VideoDownloader/settings.gradle.kts" ]; then
-            echo "root=extracted/VideoDownloader" >> "$GITHUB_OUTPUT"
-          elif [ -f "extracted/settings.gradle.kts" ]; then
-            echo "root=extracted" >> "$GITHUB_OUTPUT"
-          else
-            echo "Error: settings.gradle.kts not found"
+          set -e
+          if [ ! -f "VideoDownloader.zip" ]; then
+            echo "ERROR: VideoDownloader.zip was not found in the repository root."
+            echo "Repository files:"
+            ls -la
             exit 1
           fi
 
-      - name: Build Debug APK
+          mkdir -p extracted
+          unzip -q VideoDownloader.zip -d extracted
+
+      - name: Locate Android project root
+        id: locate
+        run: |
+          set -e
+          SETTINGS_FILE="$(find extracted -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: settings.gradle or settings.gradle.kts was not found."
+            echo "Extracted directory tree:"
+            find extracted -maxdepth 4 -print
+            exit 1
+          fi
+
+          PROJECT_ROOT="$(dirname "$SETTINGS_FILE")"
+          echo "root=$PROJECT_ROOT" >> "$GITHUB_OUTPUT"
+          echo "Detected project root: $PROJECT_ROOT"
+
+      - name: Diagnose Gradle project and build APK
         working-directory: ${{ steps.locate.outputs.root }}
         shell: bash
         run: |
           set -o pipefail
-          gradle assembleDebug --stacktrace 2>&1 | tee build.log
+          LOG_FILE="$GITHUB_WORKSPACE/build.log"
+          exec > >(tee "$LOG_FILE") 2>&1
 
-      - name: Upload build log
+          echo "=================================================="
+          echo "1. PROJECT ROOT"
+          echo "=================================================="
+          pwd
+
+          echo "=================================================="
+          echo "2. ROOT DIRECTORY CONTENTS"
+          echo "=================================================="
+          ls -la
+
+          echo "=================================================="
+          echo "3. GRADLE SETTINGS FILE"
+          echo "=================================================="
+          if [ -f settings.gradle.kts ]; then
+            sed -n '1,240p' settings.gradle.kts
+          elif [ -f settings.gradle ]; then
+            sed -n '1,240p' settings.gradle
+          else
+            echo "ERROR: No Gradle settings file in project root."
+          fi
+
+          echo "=================================================="
+          echo "4. APP DIRECTORY AND BUILD FILES"
+          echo "=================================================="
+          if [ -d app ]; then
+            find app -maxdepth 4 -type f | sort | head -300
+          else
+            echo "ERROR: app/ directory does not exist at the detected project root."
+          fi
+
+          if [ -f app/build.gradle.kts ]; then
+            echo "----- app/build.gradle.kts -----"
+            sed -n '1,280p' app/build.gradle.kts
+          elif [ -f app/build.gradle ]; then
+            echo "----- app/build.gradle -----"
+            sed -n '1,280p' app/build.gradle
+          else
+            echo "ERROR: app/build.gradle or app/build.gradle.kts was not found."
+          fi
+
+          echo "=================================================="
+          echo "5. ROOT BUILD FILES"
+          echo "=================================================="
+          for file in build.gradle.kts build.gradle gradle.properties; do
+            if [ -f "$file" ]; then
+              echo "----- $file -----"
+              sed -n '1,240p' "$file"
+            fi
+          done
+
+          echo "=================================================="
+          echo "6. GRADLE PROJECTS"
+          echo "=================================================="
+          gradle projects --stacktrace || true
+
+          echo "=================================================="
+          echo "7. ROOT TASKS"
+          echo "=================================================="
+          gradle tasks --all || true
+
+          echo "=================================================="
+          echo "8. APP TASKS"
+          echo "=================================================="
+          gradle :app:tasks --all --stacktrace || true
+
+          echo "=================================================="
+          echo "9. BUILD DEBUG APK"
+          echo "=================================================="
+          gradle :app:assembleDebug --stacktrace
+
+      - name: Upload diagnostic log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log
-          path: ${{ steps.locate.outputs.root }}/build.log
-          if-no-files-found: ignore
+          name: gradle-diagnostic-log
+          path: build.log
+          if-no-files-found: warn
 
-      - name: Upload APK
+      - name: Upload Debug APK
         if: success()
         uses: actions/upload-artifact@v4
         with:

@@ -19,9 +19,14 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      # ✅ خطوة جديدة: تثبيت Android SDK
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
-        # هذا الإجراء يثبت Gradle ويضيف الأمر `gradle` إلى PATH
+        with:
+          gradle-version: 8.7   # ✅ تثبيت نسخة Gradle المتوافقة مع AGP 8.5
 
       - name: Extract project zip
         run: unzip -q VideoDownloader.zip -d extracted

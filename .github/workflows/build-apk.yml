@@ -21,6 +21,7 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        # هذا الإجراء يثبت Gradle ويضيف الأمر `gradle` إلى PATH
 
       - name: Extract project zip
         run: unzip -q VideoDownloader.zip -d extracted
@@ -33,25 +34,13 @@ jobs:
           elif [ -f "extracted/settings.gradle.kts" ]; then
             echo "root=extracted" >> $GITHUB_OUTPUT
           else
-            echo "Error: settings.gradle.kts not found in extracted zip"
-            ls -la extracted
+            echo "Error: settings.gradle.kts not found"
             exit 1
           fi
 
-      # ✅ الخطوة الجديدة: تنزيل gradle-wrapper.jar المفقود
-      - name: Download Gradle Wrapper JAR
+      - name: Build Debug APK with Gradle
         working-directory: ${{ steps.locate.outputs.root }}
-        run: |
-          mkdir -p gradle/wrapper
-          curl -L -o gradle/wrapper/gradle-wrapper.jar https://github.com/gradle/gradle/raw/v8.7.0/gradle/wrapper/gradle-wrapper.jar
-
-      - name: Make gradlew executable
-        working-directory: ${{ steps.locate.outputs.root }}
-        run: chmod +x ./gradlew
-
-      - name: Build Debug APK
-        working-directory: ${{ steps.locate.outputs.root }}
-        run: ./gradlew assembleDebug --stacktrace
+        run: gradle assembleDebug --stacktrace
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

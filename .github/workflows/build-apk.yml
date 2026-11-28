@@ -1,5 +1,4 @@
 name: Diagnose and Build APK
-
 on:
   push:
     branches:

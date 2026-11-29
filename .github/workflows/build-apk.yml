@@ -67,19 +67,47 @@ jobs:
             'platforms;android-35' \
             'build-tools;35.0.0'
 
-      - name: Extract YUSRA source archive
+      - name: Locate and extract YUSRA Android source
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_FILE="YUSRA-complete-source.zip"
-          test -s "$ZIP_FILE" || { echo "Missing $ZIP_FILE in repository root" >&2; exit 1; }
-          mkdir -p "$RUNNER_TEMP/yusra-source"
-          unzip -q -o "$ZIP_FILE" -d "$RUNNER_TEMP/yusra-source"
-          SETTINGS_FILE="$(find "$RUNNER_TEMP/yusra-source" -type f -name settings.gradle.kts -print -quit)"
-          test -n "$SETTINGS_FILE" || { echo 'settings.gradle.kts not found in source archive' >&2; exit 1; }
-          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          DEST="$RUNNER_TEMP/yusra-source"
+          mkdir -p "$DEST"
+
+          # First accept a Gradle project committed directly to the repository.
+          DIRECT_SETTINGS="$(find . -type f -name settings.gradle.kts \
+            -not -path './.git/*' -print -quit)"
+          if [ -n "$DIRECT_SETTINGS" ]; then
+            PROJECT_DIR="$(dirname "$DIRECT_SETTINGS")"
+            echo "Using project checked out directly: $PROJECT_DIR"
+          else
+            # Otherwise search every committed ZIP; do not assume one fixed filename.
+            ARCHIVE=""
+            while IFS= read -r candidate; do
+              if unzip -Z1 "$candidate" 2>/dev/null | grep -Eq '(^|/)settings.gradle.kts$' \
+                 && unzip -Z1 "$candidate" 2>/dev/null | grep -Eq '(^|/)app/build.gradle.kts$'; then
+                ARCHIVE="$candidate"
+                break
+              fi
+            done < <(find . -type f -iname '*.zip' -not -path './.git/*' | sort)
+
+            if [ -z "$ARCHIVE" ]; then
+              echo 'No Android Gradle project found. Commit the source ZIP to this branch or commit the extracted project.' >&2
+              echo 'Files available in repository checkout:' >&2
+              find . -maxdepth 3 -type f -print | sort >&2
+              exit 1
+            fi
+
+            echo "Extracting source archive: $ARCHIVE"
+            unzip -q -o "$ARCHIVE" -d "$DEST"
+            SETTINGS_FILE="$(find "$DEST" -type f -name settings.gradle.kts -print -quit)"
+            test -n "$SETTINGS_FILE" || { echo 'settings.gradle.kts not found after extraction' >&2; exit 1; }
+            PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          fi
+
+          test -s "$PROJECT_DIR/app/build.gradle.kts" || { echo 'app/build.gradle.kts missing from selected project' >&2; exit 1; }
           echo "YUSRA_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project directory: $PROJECT_DIR"
+          echo "Selected YUSRA project: $PROJECT_DIR"
 
       - name: Verify Android project configuration
         shell: bash

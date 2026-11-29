@@ -1,343 +1,88 @@
-name: Build YUSRA Android APK
+name: Build YUSRA ARMv7 APK
 
-'on':
-  push:
+on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
 
 permissions:
   contents: read
 
 concurrency:
   group: yusra-android-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
-    name: Build and diagnose Android APK
+    name: Build debug APK (ARMv7 only)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-
-    env:
-      DIAG_LOG: ${{ github.workspace }}/build-diagnostics.log
+    timeout-minutes: 45
 
     steps:
-      - name: Initialize diagnostic log
-        shell: bash
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE"
-          : > "$DIAG_LOG"
-          {
-            echo "YUSRA build diagnostics"
-            echo "UTC time: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-            echo "Repository: $GITHUB_REPOSITORY"
-            echo "Ref: $GITHUB_REF"
-            echo "Commit: $GITHUB_SHA"
-            echo "Runner: $RUNNER_OS / $RUNNER_ARCH"
-          } | tee -a "$DIAG_LOG"
-
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set Android user directory and restore stable debug signing key
-        shell: bash
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK components
         run: |
-          set -Eeuo pipefail
-          # AGP on this runner resolves its default debug key under $ANDROID_USER_HOME/.android.
-          echo "ANDROID_USER_HOME=$HOME/.config" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_HOME=$HOME" >> "$GITHUB_ENV"
+          sdkmanager --install \
+            'platforms;android-34' \
+            'build-tools;34.0.0'
 
-      - name: Restore stable debug signing key
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.config/.android/debug.keystore
-            ~/.android/debug.keystore
-          key: yusra-debug-keystore-v3
-
-      - name: Create or restore stable Android debug signing key
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          EXPECTED_KEY="$HOME/.config/.android/debug.keystore"
-          mkdir -p "$(dirname "$EXPECTED_KEY")" "$HOME/.android"
-
-          # The exact path reported by Gradle signingReport is created first.
-          if [[ ! -s "$EXPECTED_KEY" ]]; then
-            keytool -genkeypair -v \
-              -keystore "$EXPECTED_KEY" \
-              -storepass android \
-              -alias AndroidDebugKey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-          fi
-
-          # Also copy to the conventional Android debug-key location.
-          cp -f "$EXPECTED_KEY" "$HOME/.android/debug.keystore"
-          keytool -list -keystore "$EXPECTED_KEY" -storepass android -alias AndroidDebugKey >/dev/null
-
-          echo "===== DEBUG CERTIFICATE FINGERPRINTS (KEYSTORE) ====="
-          keytool -list -v -keystore "$EXPECTED_KEY" -storepass android -alias AndroidDebugKey \
-            | tee /tmp/yusra-debug-key-fingerprints.txt
-          echo "Debug keystore exists and is readable: $EXPECTED_KEY"
-          echo "This key is for debug builds/testing only; do not use it as a production release key."
-
-      - name: Record Java and runner environment
-        if: always()
-        shell: bash
-        run: |
-          {
-            echo "\n===== JAVA / RUNNER ENVIRONMENT ====="
-            java -version 2>&1 || true
-            echo "JAVA_HOME=${JAVA_HOME:-unset}"
-            echo "PATH=$PATH"
-            uname -a || true
-            df -h . || true
-          } | tee -a "$DIAG_LOG"
-
-      - name: Locate and extract Android project
-        id: locate
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          exec > >(tee -a "$DIAG_LOG") 2>&1
-          trap 'status=$?; echo "ERROR: locate/extract step failed at line ${LINENO}, exit ${status}"; exit "$status"' ERR
-
-          echo "===== LOCATE AND EXTRACT PROJECT ====="
-          WORK_DIR="$GITHUB_WORKSPACE/android-project"
-          mkdir -p "$WORK_DIR"
-
-          PROJECT_ROOT=""
-          # Prefer the uploaded project ZIP so the newest complete project is always used.
-          mapfile -t ZIP_FILES < <(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -iname '*.zip' \
-            ! -name '*log*' ! -name '*diagnostic*' -printf '%f\n' | sort)
-
-          for zip_name in "${ZIP_FILES[@]}"; do
-            ZIP_FILE="$GITHUB_WORKSPACE/$zip_name"
-            EXTRACT_DIR="$WORK_DIR/${zip_name%.zip}"
-            echo "Trying archive: $ZIP_FILE"
-            mkdir -p "$EXTRACT_DIR"
-            if ! unzip -oq "$ZIP_FILE" -d "$EXTRACT_DIR"; then
-              echo "Skipping invalid archive: $zip_name"
-              continue
-            fi
-            SETTINGS_FILE="$(find "$EXTRACT_DIR" -type f \
-              \( -name settings.gradle.kts -o -name settings.gradle \) \
-              -not -path '*/.gradle/*' -not -path '*/build/*' -print -quit)"
-            if [[ -n "$SETTINGS_FILE" ]]; then
-              PROJECT_ROOT="$(dirname "$SETTINGS_FILE")"
-              echo "Selected project from $zip_name: $PROJECT_ROOT"
-              break
-            fi
-            echo "No Gradle settings file in $zip_name; trying next archive."
-          done
-
-          # If no supported ZIP exists, use a project already checked into the repository.
-          if [[ -z "$PROJECT_ROOT" ]]; then
-            SETTINGS_FILE="$(find "$GITHUB_WORKSPACE" -maxdepth 5 -type f \
-              \( -name settings.gradle.kts -o -name settings.gradle \) \
-              -not -path '*/.git/*' -not -path '*/.gradle/*' \
-              -not -path '*/build/*' -not -path '*/android-project/*/YUSRA-*/*' \
-              -print -quit)"
-            if [[ -n "$SETTINGS_FILE" ]]; then
-              PROJECT_ROOT="$(dirname "$SETTINGS_FILE")"
-              echo "Using existing Android project: $PROJECT_ROOT"
-            fi
-          fi
-
-          if [[ -z "$PROJECT_ROOT" ]]; then
-            echo "ERROR: No Android project ZIP or project directory found."
-            echo "Repository root contents:"
-            ls -la "$GITHUB_WORKSPACE"
-            exit 1
-          fi
-
-          [[ -f "$PROJECT_ROOT/app/build.gradle.kts" || -f "$PROJECT_ROOT/app/build.gradle" ]] || {
-            echo "ERROR: app module Gradle build file not found under $PROJECT_ROOT"; exit 1;
-          }
-          [[ -f "$PROJECT_ROOT/app/src/main/AndroidManifest.xml" ]] || {
-            echo "ERROR: AndroidManifest.xml not found under $PROJECT_ROOT"; exit 1;
-          }
-
-          # If a fresh Firebase config is uploaded at repository root, place it in app/.
-          if [[ -f "$GITHUB_WORKSPACE/google-services.json" ]]; then
-            cp "$GITHUB_WORKSPACE/google-services.json" "$PROJECT_ROOT/app/google-services.json"
-            echo "Applied repository-root google-services.json to app module."
-          fi
-
-          echo "Project root: $PROJECT_ROOT"
-          echo "root=$PROJECT_ROOT" >> "$GITHUB_OUTPUT"
-          echo "Project files (limited listing):"
-          find "$PROJECT_ROOT" -maxdepth 4 -type f | sort | head -250
-
+      # This project ZIP does not include gradlew or gradle-wrapper.jar,
+      # so install and invoke the matching Gradle version directly.
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Record Gradle and project configuration
-        if: always()
-        working-directory: ${{ steps.locate.outputs.root || github.workspace }}
-        shell: bash
+      - name: Verify project configuration
         run: |
-          {
-            echo "\n===== GRADLE / PROJECT CONFIGURATION ====="
-            gradle --version 2>&1 || true
-            echo "\n--- settings.gradle files ---"
-            find . -maxdepth 3 -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -print
-            echo "\n--- app Gradle files ---"
-            find . -maxdepth 4 -type f \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print
-            echo "\n--- Gradle wrapper properties ---"
-            find . -path '*/gradle/wrapper/gradle-wrapper.properties' -type f -exec sh -c 'echo "### $1"; cat "$1"' _ {} \;
-          } | tee -a "$DIAG_LOG"
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
+          test -f app/google-services.json
+          grep -q 'armeabi-v7a' app/build.gradle.kts
 
-      - name: Extract Android signing fingerprints
-        id: signing
-        working-directory: ${{ steps.locate.outputs.root }}
-        shell: bash
+      - name: Build APK
+        env:
+          ANDROID_USER_HOME: ${{ runner.temp }}/android-user-home
         run: |
-          set -Eeuo pipefail
-          exec > >(tee -a "$DIAG_LOG") 2>&1
-          echo "===== ANDROID SIGNING REPORT (SHA-1 / SHA-256) ====="
-          gradle :app:signingReport --stacktrace --no-daemon
+          unset ANDROID_SDK_HOME
+          mkdir -p "$ANDROID_USER_HOME"
+          gradle --no-daemon --stacktrace :app:assembleDebug
 
-      - name: Build Debug APK
-        id: build
-        working-directory: ${{ steps.locate.outputs.root }}
-        shell: bash
+      - name: Verify APK and ARMv7 native libraries
         run: |
-          set -uo pipefail
-          exec > >(tee -a "$DIAG_LOG") 2>&1
-          echo "===== GRADLE BUILD START ====="
-          echo "Command: gradle :app:assembleDebug --stacktrace --no-daemon --warning-mode all"
-          set +e
-          gradle :app:assembleDebug --stacktrace --no-daemon --warning-mode all
-          BUILD_STATUS=$?
-          set -e
-          echo "===== GRADLE BUILD EXIT CODE: $BUILD_STATUS ====="
-          echo "build_exit_code=$BUILD_STATUS" >> "$GITHUB_OUTPUT"
-          exit "$BUILD_STATUS"
-
-      - name: Verify APK
-        if: success()
-        working-directory: ${{ steps.locate.outputs.root }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          exec > >(tee -a "$DIAG_LOG") 2>&1
-          echo "===== VERIFY APK ====="
-          APK_DIR="app/build/outputs/apk"
-          find "$APK_DIR" -type f -name '*.apk' -print
-          find "$APK_DIR" -type f -name '*.apk' -print -quit | grep -q . || {
-            echo "ERROR: Build succeeded but no APK was found."; exit 1;
-          }
-
-      - name: Print fingerprints from the built APK
-        if: success()
-        id: apk_fingerprints
-        working-directory: ${{ steps.locate.outputs.root }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          exec > >(tee -a "$DIAG_LOG") 2>&1
-          APK_PATH="$(find app/build/outputs/apk -type f -name '*.apk' -print -quit)"
-          if [[ -z "$APK_PATH" ]]; then
-            echo "ERROR: APK not found; cannot extract certificate fingerprints."
-            exit 1
+          APK='app/build/outputs/apk/debug/app-debug.apk'
+          test -s "$APK"
+          echo 'APK size:'
+          du -h "$APK"
+          echo 'Native ABI folders inside APK:'
+          unzip -Z1 "$APK" | awk -F/ '$1 == "lib" && NF >= 3 {print $2}' | sort -u
+          if unzip -Z1 "$APK" | grep -q '^lib/'; then
+            unzip -Z1 "$APK" | grep '^lib/' | grep -q '^lib/armeabi-v7a/'
+            if unzip -Z1 "$APK" | grep '^lib/' | grep -Ev '^lib/armeabi-v7a/' | grep -q .; then
+              echo 'Unexpected native ABI found; expected ARMv7 only.' >&2
+              exit 1
+            fi
+          else
+            echo 'No native libraries were packaged; ABI check skipped.'
           fi
 
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
-          APKSIGNER="$(command -v apksigner || true)"
-          if [[ -z "$APKSIGNER" ]]; then
-            for candidate_root in "$SDK_ROOT" "$ANDROID_HOME" /usr/local/lib/android/sdk /opt/android-sdk; do
-              if [[ -n "$candidate_root" && -d "$candidate_root/build-tools" ]]; then
-                APKSIGNER="$(find "$candidate_root/build-tools" -type f -name apksigner -print | sort -V | tail -1)"
-                [[ -n "$APKSIGNER" ]] && break
-              fi
-            done
-          fi
-          if [[ -z "$APKSIGNER" || ! -x "$APKSIGNER" ]]; then
-            echo "ERROR: apksigner was not found. SDK_ROOT=$SDK_ROOT"
-            find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name '*apksigner*' -print 2>/dev/null || true
-            exit 1
-          fi
-
-          echo "===== FINGERPRINTS OF THE ACTUAL APK (APKSIGNER) ====="
-          echo "APK: $APK_PATH"
-          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH" 2>&1 | tee /tmp/yusra-apksigner-certificate.txt
-
-          RAW_SHA1="$(sed -nE 's/.*certificate SHA-1 digest: ([[:xdigit:]]+).*/\1/p' /tmp/yusra-apksigner-certificate.txt | head -1)"
-          RAW_SHA256="$(sed -nE 's/.*certificate SHA-256 digest: ([[:xdigit:]]+).*/\1/p' /tmp/yusra-apksigner-certificate.txt | head -1)"
-          if [[ -z "$RAW_SHA1" || -z "$RAW_SHA256" ]]; then
-            echo "ERROR: Could not parse SHA-1/SHA-256 from apksigner output."
-            exit 1
-          fi
-          format_digest() { printf '%s' "$1" | sed 's/../&:/g; s/:$//' | tr '[:lower:]' '[:upper:]'; }
-          SHA1="$(format_digest "$RAW_SHA1")"
-          SHA256="$(format_digest "$RAW_SHA256")"
-
-          {
-            echo "### Android signing fingerprints"
-            echo "**APK:** \`$APK_PATH\`"
-            echo "**SHA-1:** \`$SHA1\`"
-            echo "**SHA-256:** \`$SHA256\`"
-            echo "These are extracted from the APK's actual signing certificate using apksigner."
-            echo "Copy them into Firebase Project settings → Your apps → Android app → Add fingerprint."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload Debug APK
-        if: success()
-        uses: actions/upload-artifact@v6
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: YUSRA-debug-apk
-          path: ${{ steps.locate.outputs.root }}/app/build/outputs/apk/**/*.apk
+          name: YUSRA-ARMv7-debug-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
-          retention-days: 14
-
-      - name: Collect final diagnostics and write summary
-        if: always()
-        shell: bash
-        run: |
-          {
-            echo "\n===== FINAL JOB STATUS ====="
-            echo "Job status: ${{ job.status }}"
-            echo "Workflow: $GITHUB_WORKFLOW"
-            echo "Run ID: $GITHUB_RUN_ID"
-            echo "Run attempt: $GITHUB_RUN_ATTEMPT"
-            echo "Commit: $GITHUB_SHA"
-            echo "Completed UTC: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-            echo "\n===== RECENT ERROR MARKERS ====="
-            grep -n -i -E '(^|[[:space:]])(e:|error:|failed|failure|exception|could not|cannot|unresolved reference)' "$DIAG_LOG" | tail -100 || true
-          } | tee -a "$DIAG_LOG"
-
-          {
-            echo "## YUSRA Android build diagnostics"
-            echo "- **Job status:** ${{ job.status }}"
-            echo "- **Commit:** $GITHUB_SHA"
-            echo "- **Run:** $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            echo "- Full diagnostic log is attached as the YUSRA-build-diagnostics artifact."
-            echo "- If the build failed, inspect the first error marker in the artifact or the failed step logs."
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload complete diagnostics
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: YUSRA-build-diagnostics
-          path: |
-            build-diagnostics.log
-            /tmp/yusra-apk-certificate.txt
-            /tmp/yusra-apksigner-certificate.txt
-            /tmp/yusra-debug-key-fingerprints.txt
-            ${{ steps.locate.outputs.root }}/app/build/reports/**
-            ${{ steps.locate.outputs.root }}/app/build/outputs/logs/**
-          if-no-files-found: warn
           retention-days: 14

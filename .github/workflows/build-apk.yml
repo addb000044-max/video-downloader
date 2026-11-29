@@ -1,5 +1,4 @@
 name: Build YUSRA Android APK
-
 'on': [push, workflow_dispatch]
 
 permissions:

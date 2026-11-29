@@ -31,18 +31,14 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Do not use android-actions/setup-android here. The runner image already
-      # contains the Android SDK; discover sdkmanager instead of assuming a versioned path.
       - name: Locate or install Android command-line tools
         shell: bash
         run: |
           set -euo pipefail
           SDK="$ANDROID_HOME"
           mkdir -p "$SDK/cmdline-tools"
-          SDKMANAGER="$(find "$SDK" -type f -name sdkmanager -perm /111 -print -quit 2>/dev/null || true)"
-
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager -perm /111 -print -quit 2>/dev/null || true)"
           if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found in preinstalled SDK; installing command-line tools"
             TMP_DIR="$(mktemp -d)"
             curl -fL --retry 3 --retry-delay 2 \
               https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
@@ -54,56 +50,56 @@ jobs:
             cp -a "$TMP_DIR/unpacked/cmdline-tools/." "$SDK/cmdline-tools/latest/"
             SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
           fi
-
           test -x "$SDKMANAGER"
-          SDKMANAGER_DIR="$(dirname "$SDKMANAGER")"
-          echo "$SDKMANAGER_DIR" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "$SDK/platform-tools" >> "$GITHUB_PATH"
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-          echo "Found sdkmanager: $SDKMANAGER"
+          echo "Using sdkmanager: $SDKMANAGER"
           "$SDKMANAGER" --version
 
-      - name: Install Android SDK packages
+      - name: Install Android SDK 35
         shell: bash
         run: |
           set -euo pipefail
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
           "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
             'platform-tools' \
-            'platforms;android-34' \
-            'build-tools;34.0.0'
+            'platforms;android-35' \
+            'build-tools;35.0.0'
 
-      - name: Extract Android project source
+      - name: Extract YUSRA source archive
         shell: bash
         run: |
           set -euo pipefail
           ZIP_FILE="YUSRA-complete-source.zip"
-          test -s "$ZIP_FILE" || { echo "Missing source archive: $ZIP_FILE" >&2; ls -la; exit 1; }
+          test -s "$ZIP_FILE" || { echo "Missing $ZIP_FILE in repository root" >&2; exit 1; }
           mkdir -p "$RUNNER_TEMP/yusra-source"
           unzip -q -o "$ZIP_FILE" -d "$RUNNER_TEMP/yusra-source"
           SETTINGS_FILE="$(find "$RUNNER_TEMP/yusra-source" -type f -name settings.gradle.kts -print -quit)"
-          test -n "$SETTINGS_FILE" || { echo 'settings.gradle.kts not found inside ZIP' >&2; find "$RUNNER_TEMP/yusra-source" -maxdepth 4 -type f | head -100; exit 1; }
+          test -n "$SETTINGS_FILE" || { echo 'settings.gradle.kts not found in source archive' >&2; exit 1; }
           PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
           echo "YUSRA_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project root: $PROJECT_DIR"
+          echo "Project directory: $PROJECT_DIR"
+
+      - name: Verify Android project configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$YUSRA_PROJECT_DIR"
+          for f in settings.gradle.kts build.gradle.kts app/build.gradle.kts app/google-services.json; do
+            test -s "$f" || { echo "Missing project file: $f" >&2; exit 1; }
+          done
+          grep -q 'compileSdk = 35' app/build.gradle.kts
+          grep -q 'armeabi-v7a' app/build.gradle.kts
+          grep -q 'version "8.6.1"' build.gradle.kts
+          echo 'Project configuration checks passed.'
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Verify project files
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$YUSRA_PROJECT_DIR"
-          for FILE in settings.gradle.kts build.gradle.kts app/build.gradle.kts app/google-services.json; do
-            test -s "$FILE" || { echo "Missing required project file: $FILE" >&2; exit 1; }
-            echo "OK: $FILE"
-          done
-          grep -q 'armeabi-v7a' app/build.gradle.kts || { echo 'armeabi-v7a is not configured' >&2; exit 1; }
-
-      - name: Build debug APK (ARMv7)
+      - name: Build debug APK
         shell: bash
         env:
           ANDROID_USER_HOME: ${{ runner.temp }}/android-user-home
@@ -114,21 +110,18 @@ jobs:
           cd "$YUSRA_PROJECT_DIR"
           gradle --no-daemon --stacktrace :app:assembleDebug
 
-      - name: Verify APK and native ABI
+      - name: Verify APK and ABI
         shell: bash
         run: |
           set -euo pipefail
           cd "$YUSRA_PROJECT_DIR"
           APK='app/build/outputs/apk/debug/app-debug.apk'
-          test -s "$APK" || { echo "APK not generated: $APK" >&2; exit 1; }
+          test -s "$APK" || { echo 'APK was not generated' >&2; exit 1; }
           echo "APK size: $(du -h "$APK" | cut -f1)"
           mapfile -t ABIS < <(unzip -Z1 "$APK" | awk -F/ '$1 == "lib" && NF >= 3 {print $2}' | sort -u)
-          printf 'Native ABIs: %s\n' "${ABIS[*]:-(no native libraries)}"
+          printf 'Packaged native ABIs: %s\n' "${ABIS[*]:-(none)}"
           for ABI in "${ABIS[@]}"; do
-            if [ "$ABI" != 'armeabi-v7a' ]; then
-              echo "Unexpected ABI packaged: $ABI" >&2
-              exit 1
-            fi
+            [ "$ABI" = 'armeabi-v7a' ] || { echo "Unexpected ABI: $ABI" >&2; exit 1; }
           done
 
       - name: Upload APK artifact

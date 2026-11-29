@@ -1,17 +1,40 @@
 name: Build YUSRA Android APK
 
-'on': [push, workflow_dispatch]
+'on':
+  push:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: yusra-android-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
-    name: Build Debug APK
+    name: Build and diagnose Android APK
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
+
+    env:
+      DIAG_LOG: ${{ github.workspace }}/build-diagnostics.log
 
     steps:
+      - name: Initialize diagnostic log
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE"
+          : > "$DIAG_LOG"
+          {
+            echo "YUSRA build diagnostics"
+            echo "UTC time: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "Repository: $GITHUB_REPOSITORY"
+            echo "Ref: $GITHUB_REF"
+            echo "Commit: $GITHUB_SHA"
+            echo "Runner: $RUNNER_OS / $RUNNER_ARCH"
+          } | tee -a "$DIAG_LOG"
+
       - name: Checkout repository
         uses: actions/checkout@v6
 
@@ -21,65 +44,95 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Record Java and runner environment
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "\n===== JAVA / RUNNER ENVIRONMENT ====="
+            java -version 2>&1 || true
+            echo "JAVA_HOME=${JAVA_HOME:-unset}"
+            echo "PATH=$PATH"
+            uname -a || true
+            df -h . || true
+          } | tee -a "$DIAG_LOG"
+
       - name: Locate and extract Android project
         id: locate
         shell: bash
         run: |
-          set -euo pipefail
-          touch "$GITHUB_WORKSPACE/build.log"
+          set -Eeuo pipefail
+          exec > >(tee -a "$DIAG_LOG") 2>&1
+          trap 'status=$?; echo "ERROR: locate/extract step failed at line ${LINENO}, exit ${status}"; exit "$status"' ERR
 
+          echo "===== LOCATE AND EXTRACT PROJECT ====="
           WORK_DIR="$GITHUB_WORKSPACE/android-project"
           mkdir -p "$WORK_DIR"
 
-          if [ -f "$GITHUB_WORKSPACE/settings.gradle.kts" ] || [ -f "$GITHUB_WORKSPACE/settings.gradle" ]; then
+          if [[ -f "$GITHUB_WORKSPACE/settings.gradle.kts" || -f "$GITHUB_WORKSPACE/settings.gradle" ]]; then
             PROJECT_ROOT="$GITHUB_WORKSPACE"
           else
             ZIP_FILE=""
-
             for candidate in \
+              "$GITHUB_WORKSPACE/YUSRA-full-source-with-splash-FFmpeg-fix.zip" \
               "$GITHUB_WORKSPACE/YUSRA-full-source-with-splash.zip" \
               "$GITHUB_WORKSPACE/YUSRA.zip" \
               "$GITHUB_WORKSPACE/VideoDownloader.zip"; do
-              if [ -f "$candidate" ]; then
-                ZIP_FILE="$candidate"
-                break
-              fi
+              if [[ -f "$candidate" ]]; then ZIP_FILE="$candidate"; break; fi
             done
 
-            if [ -z "$ZIP_FILE" ]; then
-              echo "::error::No Android project ZIP found in repository root."
+            if [[ -z "$ZIP_FILE" ]]; then
+              echo "ERROR: No supported Android project ZIP found in repository root."
+              echo "Repository root contents:"
               ls -la "$GITHUB_WORKSPACE"
               exit 1
             fi
 
+            echo "Extracting: $ZIP_FILE"
             unzip -q "$ZIP_FILE" -d "$WORK_DIR"
-
-            SETTINGS_FILE="$(find "$WORK_DIR" -type f \( -name settings.gradle.kts -o -name settings.gradle \) -not -path '*/.gradle/*' -print -quit)"
-            if [ -z "$SETTINGS_FILE" ]; then
-              echo "::error::Gradle settings file not found in ZIP."
+            SETTINGS_FILE="$(find "$WORK_DIR" -type f \
+              \( -name settings.gradle.kts -o -name settings.gradle \) \
+              -not -path '*/.gradle/*' -print -quit)"
+            if [[ -z "$SETTINGS_FILE" ]]; then
+              echo "ERROR: settings.gradle(.kts) not found after extraction."
+              find "$WORK_DIR" -maxdepth 5 -type f -print | head -200
               exit 1
             fi
-
             PROJECT_ROOT="$(dirname "$SETTINGS_FILE")"
           fi
 
-          if [ ! -f "$PROJECT_ROOT/app/build.gradle.kts" ] && [ ! -f "$PROJECT_ROOT/app/build.gradle" ]; then
-            echo "::error::App module Gradle build file not found."
-            exit 1
-          fi
+          [[ -f "$PROJECT_ROOT/app/build.gradle.kts" || -f "$PROJECT_ROOT/app/build.gradle" ]] || {
+            echo "ERROR: app module Gradle build file not found under $PROJECT_ROOT"; exit 1;
+          }
+          [[ -f "$PROJECT_ROOT/app/src/main/AndroidManifest.xml" ]] || {
+            echo "ERROR: AndroidManifest.xml not found under $PROJECT_ROOT"; exit 1;
+          }
 
-          if [ ! -f "$PROJECT_ROOT/app/src/main/AndroidManifest.xml" ]; then
-            echo "::error::AndroidManifest.xml not found."
-            exit 1
-          fi
-
+          echo "Project root: $PROJECT_ROOT"
           echo "root=$PROJECT_ROOT" >> "$GITHUB_OUTPUT"
-          echo "Detected project root: $PROJECT_ROOT"
+          echo "Project files (limited listing):"
+          find "$PROJECT_ROOT" -maxdepth 4 -type f | sort | head -250
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+
+      - name: Record Gradle and project configuration
+        if: always()
+        working-directory: ${{ steps.locate.outputs.root || github.workspace }}
+        shell: bash
+        run: |
+          {
+            echo "\n===== GRADLE / PROJECT CONFIGURATION ====="
+            gradle --version 2>&1 || true
+            echo "\n--- settings.gradle files ---"
+            find . -maxdepth 3 -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -print
+            echo "\n--- app Gradle files ---"
+            find . -maxdepth 4 -type f \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -print
+            echo "\n--- Gradle wrapper properties ---"
+            find . -path '*/gradle/wrapper/gradle-wrapper.properties' -type f -exec sh -c 'echo "### $1"; cat "$1"' _ {} \;
+          } | tee -a "$DIAG_LOG"
 
       - name: Build Debug APK
         id: build
@@ -87,14 +140,15 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          LOG="$GITHUB_WORKSPACE/build.log"
-          touch "$LOG"
-
+          exec > >(tee -a "$DIAG_LOG") 2>&1
+          echo "===== GRADLE BUILD START ====="
+          echo "Command: gradle :app:assembleDebug --stacktrace --no-daemon --warning-mode all"
           set +e
-          gradle :app:assembleDebug --stacktrace --no-daemon --warning-mode all 2>&1 | tee "$LOG"
-          BUILD_STATUS=${PIPESTATUS[0]}
+          gradle :app:assembleDebug --stacktrace --no-daemon --warning-mode all
+          BUILD_STATUS=$?
           set -e
-
+          echo "===== GRADLE BUILD EXIT CODE: $BUILD_STATUS ====="
+          echo "build_exit_code=$BUILD_STATUS" >> "$GITHUB_OUTPUT"
           exit "$BUILD_STATUS"
 
       - name: Verify APK
@@ -102,15 +156,14 @@ jobs:
         working-directory: ${{ steps.locate.outputs.root }}
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
+          exec > >(tee -a "$DIAG_LOG") 2>&1
+          echo "===== VERIFY APK ====="
           APK_DIR="app/build/outputs/apk"
-
-          if ! find "$APK_DIR" -type f -name '*.apk' -print -quit | grep -q .; then
-            echo "::error::No APK was generated."
-            exit 1
-          fi
-
           find "$APK_DIR" -type f -name '*.apk' -print
+          find "$APK_DIR" -type f -name '*.apk' -print -quit | grep -q . || {
+            echo "ERROR: Build succeeded but no APK was found."; exit 1;
+          }
 
       - name: Upload Debug APK
         if: success()
@@ -121,11 +174,39 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload build log
+      - name: Collect final diagnostics and write summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "\n===== FINAL JOB STATUS ====="
+            echo "Job status: ${{ job.status }}"
+            echo "Workflow: $GITHUB_WORKFLOW"
+            echo "Run ID: $GITHUB_RUN_ID"
+            echo "Run attempt: $GITHUB_RUN_ATTEMPT"
+            echo "Commit: $GITHUB_SHA"
+            echo "Completed UTC: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "\n===== RECENT ERROR MARKERS ====="
+            grep -n -i -E '(^|[[:space:]])(e:|error:|failed|failure|exception|could not|cannot|unresolved reference)' "$DIAG_LOG" | tail -100 || true
+          } | tee -a "$DIAG_LOG"
+
+          {
+            echo "## YUSRA Android build diagnostics"
+            echo "- **Job status:** ${{ job.status }}"
+            echo "- **Commit:** $GITHUB_SHA"
+            echo "- **Run:** $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "- Full diagnostic log is attached as the YUSRA-build-diagnostics artifact."
+            echo "- If the build failed, inspect the first error marker in the artifact or the failed step logs."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload complete diagnostics
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: YUSRA-build-log
-          path: build.log
+          name: YUSRA-build-diagnostics
+          path: |
+            build-diagnostics.log
+            ${{ steps.locate.outputs.root }}/app/build/reports/**
+            ${{ steps.locate.outputs.root }}/app/build/outputs/logs/**
           if-no-files-found: warn
-          retention-days: 7
+          retention-days: 14

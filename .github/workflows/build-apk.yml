@@ -15,8 +15,11 @@ concurrency:
 jobs:
   build:
     name: Build debug APK (ARMv7 only)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository
@@ -28,23 +31,48 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      # Do not use android-actions/setup-android here. The runner image already
+      # contains the Android SDK; discover sdkmanager instead of assuming a versioned path.
+      - name: Locate or install Android command-line tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="$ANDROID_HOME"
+          mkdir -p "$SDK/cmdline-tools"
+          SDKMANAGER="$(find "$SDK" -type f -name sdkmanager -perm /111 -print -quit 2>/dev/null || true)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found in preinstalled SDK; installing command-line tools"
+            TMP_DIR="$(mktemp -d)"
+            curl -fL --retry 3 --retry-delay 2 \
+              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
+              -o "$TMP_DIR/cmdline-tools.zip"
+            mkdir -p "$TMP_DIR/unpacked"
+            unzip -q "$TMP_DIR/cmdline-tools.zip" -d "$TMP_DIR/unpacked"
+            rm -rf "$SDK/cmdline-tools/latest"
+            mkdir -p "$SDK/cmdline-tools/latest"
+            cp -a "$TMP_DIR/unpacked/cmdline-tools/." "$SDK/cmdline-tools/latest/"
+            SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          test -x "$SDKMANAGER"
+          SDKMANAGER_DIR="$(dirname "$SDKMANAGER")"
+          echo "$SDKMANAGER_DIR" >> "$GITHUB_PATH"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "Found sdkmanager: $SDKMANAGER"
+          "$SDKMANAGER" --version
 
       - name: Install Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          echo "ANDROID_HOME=${ANDROID_HOME:-}"
-          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-}"
-          command -v sdkmanager
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install \
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
             'platform-tools' \
             'platforms;android-34' \
             'build-tools;34.0.0'
 
-      # The repository stores the Android project inside this ZIP.
       - name: Extract Android project source
         shell: bash
         run: |
@@ -54,11 +82,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/yusra-source"
           unzip -q -o "$ZIP_FILE" -d "$RUNNER_TEMP/yusra-source"
           SETTINGS_FILE="$(find "$RUNNER_TEMP/yusra-source" -type f -name settings.gradle.kts -print -quit)"
-          test -n "$SETTINGS_FILE" || { echo 'settings.gradle.kts was not found inside the ZIP' >&2; find "$RUNNER_TEMP/yusra-source" -maxdepth 4 -type f | head -100; exit 1; }
+          test -n "$SETTINGS_FILE" || { echo 'settings.gradle.kts not found inside ZIP' >&2; find "$RUNNER_TEMP/yusra-source" -maxdepth 4 -type f | head -100; exit 1; }
           PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
           echo "YUSRA_PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Extracted project root: $PROJECT_DIR"
-          find "$PROJECT_DIR" -maxdepth 2 -type f | sort | head -100
+          echo "Project root: $PROJECT_DIR"
 
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
@@ -74,7 +101,7 @@ jobs:
             test -s "$FILE" || { echo "Missing required project file: $FILE" >&2; exit 1; }
             echo "OK: $FILE"
           done
-          grep -q 'armeabi-v7a' app/build.gradle.kts || { echo 'armeabi-v7a is not configured in app/build.gradle.kts' >&2; exit 1; }
+          grep -q 'armeabi-v7a' app/build.gradle.kts || { echo 'armeabi-v7a is not configured' >&2; exit 1; }
 
       - name: Build debug APK (ARMv7)
         shell: bash
@@ -93,7 +120,7 @@ jobs:
           set -euo pipefail
           cd "$YUSRA_PROJECT_DIR"
           APK='app/build/outputs/apk/debug/app-debug.apk'
-          test -s "$APK" || { echo "APK was not generated: $APK" >&2; exit 1; }
+          test -s "$APK" || { echo "APK not generated: $APK" >&2; exit 1; }
           echo "APK size: $(du -h "$APK" | cut -f1)"
           mapfile -t ABIS < <(unzip -Z1 "$APK" | awk -F/ '$1 == "lib" && NF >= 3 {print $2}' | sort -u)
           printf 'Native ABIs: %s\n' "${ABIS[*]:-(no native libraries)}"

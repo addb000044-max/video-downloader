@@ -134,24 +134,55 @@ jobs:
             find . -path '*/gradle/wrapper/gradle-wrapper.properties' -type f -exec sh -c 'echo "### $1"; cat "$1"' _ {} \;
           } | tee -a "$DIAG_LOG"
 
-      # ✅ الخطوة الجديدة الوحيدة — تقييد ABI إلى armeabi-v7a فقط
-      - name: Restrict ABIs to armeabi-v7a only
+      - name: Edit app/build.gradle.kts for ARMv7 only
         working-directory: ${{ steps.locate.outputs.root }}
         shell: bash
         run: |
           set -Eeuo pipefail
           exec > >(tee -a "$DIAG_LOG") 2>&1
-          echo "===== RESTRICT ABIs TO armeabi-v7a ====="
-          BUILD_FILE="app/build.gradle.kts"
-          [[ -f "$BUILD_FILE" ]] || BUILD_FILE="app/build.gradle"
-          echo "Target file: $BUILD_FILE"
-          echo "--- Before ---"
-          grep -nE '(armeabi-v7a|arm64-v8a|x86)' "$BUILD_FILE" || true
-          sed -i 's/"armeabi-v7a", "arm64-v8a", "x86", "x86_64"/"armeabi-v7a"/g' "$BUILD_FILE"
-          sed -i 's/"armeabi-v7a", "arm64-v8a", "x86_64", "x86"/"armeabi-v7a"/g' "$BUILD_FILE"
-          echo "--- After ---"
-          grep -nE '(armeabi-v7a|arm64-v8a|x86)' "$BUILD_FILE" || true
-          echo "ABI restriction complete."
+          echo "===== EDIT app/build.gradle.kts FOR ARMEABI-V7A ====="
+
+          python3 - <<'PYEOF'
+          import re, sys
+          from pathlib import Path
+
+          path = Path("app/build.gradle.kts")
+          if not path.exists():
+              path = Path("app/build.gradle")
+          print(f"Target: {path.resolve()}")
+
+          text = path.read_text(encoding="utf-8")
+          print("\n========== BEFORE ==========")
+          for i, line in enumerate(text.splitlines(), 1):
+              if "armeabi" in line or "arm64" in line or "x86" in line or "abiFilters" in line or "include(" in line:
+                  print(f"{i:4d}: {line}")
+
+          text_new, n1 = re.subn(
+              r'(abiFilters\s*\+?=\s*listOf\()("[^"]+"(?:\s*,\s*"[^"]+")*)(\))',
+              r'\1"armeabi-v7a"\3',
+              text
+          )
+          text_new, n2 = re.subn(
+              r'(include\()("[^"]+"(?:\s*,\s*"[^"]+")*)(\))',
+              r'\1"armeabi-v7a"\3',
+              text_new
+          )
+
+          print(f"\nReplacements: abiFilters={n1}, include={n2}")
+          if n1 + n2 == 0:
+              print("WARNING: No ABI lines matched. File unchanged.")
+
+          path.write_text(text_new, encoding="utf-8")
+
+          print("\n========== AFTER ==========")
+          for i, line in enumerate(text_new.splitlines(), 1):
+              if "armeabi" in line or "arm64" in line or "x86" in line or "abiFilters" in line or "include(" in line:
+                  print(f"{i:4d}: {line}")
+
+          print("\n========== FULL FILE (head 80 lines) ==========")
+          for i, line in enumerate(text_new.splitlines()[:80], 1):
+              print(f"{i:4d}: {line}")
+          PYEOF
 
       - name: Build Debug APK
         id: build

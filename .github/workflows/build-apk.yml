@@ -18,6 +18,9 @@ jobs:
     name: Build debug APK (ARMv7 only)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
 
     steps:
       - name: Checkout repository
@@ -29,24 +32,45 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK components
+      # GitHub-hosted Ubuntu runners already contain Android SDK.
+      # Avoid setup-android: it was replacing the runner's command-line tools
+      # and failing while refreshing the remote package repository.
+      - name: Locate Android SDK tools
+        shell: bash
         run: |
-          sdkmanager --install \
+          set -euo pipefail
+          test -d "$ANDROID_HOME"
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager was not found under $ANDROID_HOME/cmdline-tools" >&2
+            find "$ANDROID_HOME" -maxdepth 4 -type f -name sdkmanager -print || true
+            exit 1
+          fi
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "Using: $SDKMANAGER"
+          "$SDKMANAGER" --version
+
+      - name: Accept licenses and install Android 34 packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+            'platform-tools' \
             'platforms;android-34' \
             'build-tools;34.0.0'
 
-      # This project ZIP does not include gradlew or gradle-wrapper.jar,
-      # so install and invoke the matching Gradle version directly.
+      # The source archive did not contain gradlew / gradle-wrapper.jar.
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Verify project configuration
+      - name: Verify project files
+        shell: bash
         run: |
+          set -euo pipefail
           test -f settings.gradle.kts
           test -f build.gradle.kts
           test -f app/build.gradle.kts
@@ -54,30 +78,30 @@ jobs:
           grep -q 'armeabi-v7a' app/build.gradle.kts
 
       - name: Build APK
+        shell: bash
         env:
           ANDROID_USER_HOME: ${{ runner.temp }}/android-user-home
         run: |
-          unset ANDROID_SDK_HOME
+          set -euo pipefail
+          unset ANDROID_SDK_HOME || true
           mkdir -p "$ANDROID_USER_HOME"
           gradle --no-daemon --stacktrace :app:assembleDebug
 
-      - name: Verify APK and ARMv7 native libraries
+      - name: Verify APK and native ABI
+        shell: bash
         run: |
+          set -euo pipefail
           APK='app/build/outputs/apk/debug/app-debug.apk'
           test -s "$APK"
-          echo 'APK size:'
-          du -h "$APK"
-          echo 'Native ABI folders inside APK:'
-          unzip -Z1 "$APK" | awk -F/ '$1 == "lib" && NF >= 3 {print $2}' | sort -u
-          if unzip -Z1 "$APK" | grep -q '^lib/'; then
-            unzip -Z1 "$APK" | grep '^lib/' | grep -q '^lib/armeabi-v7a/'
-            if unzip -Z1 "$APK" | grep '^lib/' | grep -Ev '^lib/armeabi-v7a/' | grep -q .; then
-              echo 'Unexpected native ABI found; expected ARMv7 only.' >&2
+          echo "APK size: $(du -h "$APK" | cut -f1)"
+          mapfile -t ABIS < <(unzip -Z1 "$APK" | awk -F/ '$1 == "lib" && NF >= 3 {print $2}' | sort -u)
+          printf 'Native ABIs: %s\n' "${ABIS[*]:-(no native libraries)}"
+          for ABI in "${ABIS[@]}"; do
+            if [ "$ABI" != 'armeabi-v7a' ]; then
+              echo "Unexpected ABI packaged: $ABI" >&2
               exit 1
             fi
-          else
-            echo 'No native libraries were packaged; ABI check skipped.'
-          fi
+          done
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

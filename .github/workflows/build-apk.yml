@@ -44,6 +44,30 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Restore stable debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: yusra-debug-keystore-v1
+
+      - name: Create debug signing key if missing
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$HOME/.android"
+          if [[ ! -f "$HOME/.android/debug.keystore" ]]; then
+            keytool -genkeypair -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          echo "Stable debug keystore is ready. This key is for debug/testing builds only."
+
       - name: Record Java and runner environment
         if: always()
         shell: bash
@@ -69,55 +93,49 @@ jobs:
           WORK_DIR="$GITHUB_WORKSPACE/android-project"
           mkdir -p "$WORK_DIR"
 
-          # 1) Prefer an already-extracted project at repository root or in android-project/.
-          SETTINGS_FILE="$(find "$GITHUB_WORKSPACE" -maxdepth 5 -type f \
-            \( -name settings.gradle.kts -o -name settings.gradle \) \
-            -not -path '*/.git/*' -not -path '*/.gradle/*' \
-            -not -path '*/build/*' -print -quit)"
+          PROJECT_ROOT=""
+          # Prefer the uploaded project ZIP so the newest complete project is always used.
+          mapfile -t ZIP_FILES < <(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -iname '*.zip' \
+            ! -name '*log*' ! -name '*diagnostic*' -printf '%f\n' | sort)
 
-          if [[ -n "$SETTINGS_FILE" ]]; then
-            PROJECT_ROOT="$(dirname "$SETTINGS_FILE")"
-            echo "Using existing Android project: $PROJECT_ROOT"
-          else
-            # 2) Accept any ZIP in the repository root, including YUSRA-armv7-only.zip.
-            mapfile -t ZIP_FILES < <(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -iname '*.zip' \
-              ! -name '*log*' ! -name '*diagnostic*' -printf '%f\n' | sort)
-
-            if [[ ${#ZIP_FILES[@]} -eq 0 ]]; then
-              echo "ERROR: No Android project directory or ZIP found."
-              echo "Repository root contents:"
-              ls -la "$GITHUB_WORKSPACE"
-              exit 1
+          for zip_name in "${ZIP_FILES[@]}"; do
+            ZIP_FILE="$GITHUB_WORKSPACE/$zip_name"
+            EXTRACT_DIR="$WORK_DIR/${zip_name%.zip}"
+            echo "Trying archive: $ZIP_FILE"
+            mkdir -p "$EXTRACT_DIR"
+            if ! unzip -oq "$ZIP_FILE" -d "$EXTRACT_DIR"; then
+              echo "Skipping invalid archive: $zip_name"
+              continue
             fi
-
-            PROJECT_ROOT=""
-            for zip_name in "${ZIP_FILES[@]}"; do
-              ZIP_FILE="$GITHUB_WORKSPACE/$zip_name"
-              EXTRACT_DIR="$WORK_DIR/${zip_name%.zip}"
-              echo "Trying archive: $ZIP_FILE"
-              mkdir -p "$EXTRACT_DIR"
-              if ! unzip -oq "$ZIP_FILE" -d "$EXTRACT_DIR"; then
-                echo "Skipping invalid archive: $zip_name"
-                continue
-              fi
-
-              SETTINGS_FILE="$(find "$EXTRACT_DIR" -type f \
-                \( -name settings.gradle.kts -o -name settings.gradle \) \
-                -not -path '*/.gradle/*' -not -path '*/build/*' -print -quit)"
-              if [[ -n "$SETTINGS_FILE" ]]; then
-                PROJECT_ROOT="$(dirname "$SETTINGS_FILE")"
-                echo "Selected project from $zip_name: $PROJECT_ROOT"
-                break
-              fi
-              echo "No Gradle settings file in $zip_name; trying next archive."
-            done
-
-            if [[ -z "$PROJECT_ROOT" ]]; then
-              echo "ERROR: No ZIP contained settings.gradle(.kts)."
-              echo "Extracted files (limited):"
-              find "$WORK_DIR" -maxdepth 6 -type f -print | head -250
-              exit 1
+            SETTINGS_FILE="$(find "$EXTRACT_DIR" -type f \
+              \( -name settings.gradle.kts -o -name settings.gradle \) \
+              -not -path '*/.gradle/*' -not -path '*/build/*' -print -quit)"
+            if [[ -n "$SETTINGS_FILE" ]]; then
+              PROJECT_ROOT="$(dirname "$SETTINGS_FILE")"
+              echo "Selected project from $zip_name: $PROJECT_ROOT"
+              break
             fi
+            echo "No Gradle settings file in $zip_name; trying next archive."
+          done
+
+          # If no supported ZIP exists, use a project already checked into the repository.
+          if [[ -z "$PROJECT_ROOT" ]]; then
+            SETTINGS_FILE="$(find "$GITHUB_WORKSPACE" -maxdepth 5 -type f \
+              \( -name settings.gradle.kts -o -name settings.gradle \) \
+              -not -path '*/.git/*' -not -path '*/.gradle/*' \
+              -not -path '*/build/*' -not -path '*/android-project/*/YUSRA-*/*' \
+              -print -quit)"
+            if [[ -n "$SETTINGS_FILE" ]]; then
+              PROJECT_ROOT="$(dirname "$SETTINGS_FILE")"
+              echo "Using existing Android project: $PROJECT_ROOT"
+            fi
+          fi
+
+          if [[ -z "$PROJECT_ROOT" ]]; then
+            echo "ERROR: No Android project ZIP or project directory found."
+            echo "Repository root contents:"
+            ls -la "$GITHUB_WORKSPACE"
+            exit 1
           fi
 
           [[ -f "$PROJECT_ROOT/app/build.gradle.kts" || -f "$PROJECT_ROOT/app/build.gradle" ]] || {
@@ -126,6 +144,12 @@ jobs:
           [[ -f "$PROJECT_ROOT/app/src/main/AndroidManifest.xml" ]] || {
             echo "ERROR: AndroidManifest.xml not found under $PROJECT_ROOT"; exit 1;
           }
+
+          # If a fresh Firebase config is uploaded at repository root, place it in app/.
+          if [[ -f "$GITHUB_WORKSPACE/google-services.json" ]]; then
+            cp "$GITHUB_WORKSPACE/google-services.json" "$PROJECT_ROOT/app/google-services.json"
+            echo "Applied repository-root google-services.json to app module."
+          fi
 
           echo "Project root: $PROJECT_ROOT"
           echo "root=$PROJECT_ROOT" >> "$GITHUB_OUTPUT"
@@ -152,6 +176,16 @@ jobs:
             echo "\n--- Gradle wrapper properties ---"
             find . -path '*/gradle/wrapper/gradle-wrapper.properties' -type f -exec sh -c 'echo "### $1"; cat "$1"' _ {} \;
           } | tee -a "$DIAG_LOG"
+
+      - name: Extract Android signing fingerprints
+        id: signing
+        working-directory: ${{ steps.locate.outputs.root }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          exec > >(tee -a "$DIAG_LOG") 2>&1
+          echo "===== ANDROID SIGNING REPORT (SHA-1 / SHA-256) ====="
+          gradle :app:signingReport --stacktrace --no-daemon
 
       - name: Build Debug APK
         id: build
@@ -183,6 +217,32 @@ jobs:
           find "$APK_DIR" -type f -name '*.apk' -print -quit | grep -q . || {
             echo "ERROR: Build succeeded but no APK was found."; exit 1;
           }
+
+      - name: Print fingerprints from the built APK
+        if: success()
+        id: apk_fingerprints
+        working-directory: ${{ steps.locate.outputs.root }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          exec > >(tee -a "$DIAG_LOG") 2>&1
+          APK_PATH="$(find app/build/outputs/apk -type f -name '*.apk' -print -quit)"
+          if [[ -z "$APK_PATH" ]]; then
+            echo "ERROR: APK not found; cannot extract certificate fingerprints."
+            exit 1
+          fi
+          echo "===== FINGERPRINTS OF THE ACTUAL APK ====="
+          echo "APK: $APK_PATH"
+          keytool -printcert -jarfile "$APK_PATH" | tee /tmp/yusra-apk-certificate.txt
+          SHA1="$(awk -F': ' '/SHA1:/{print $2; exit}' /tmp/yusra-apk-certificate.txt)"
+          SHA256="$(awk -F': ' '/SHA256:/{print $2; exit}' /tmp/yusra-apk-certificate.txt)"
+          {
+            echo "### Android signing fingerprints"
+            echo "**APK:** \`$APK_PATH\`"
+            echo "**SHA-1:** \`$SHA1\`"
+            echo "**SHA-256:** \`$SHA256\`"
+            echo "Copy these values into Firebase Project settings → Your apps → Android app → Add fingerprint."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debug APK
         if: success()
@@ -225,6 +285,7 @@ jobs:
           name: YUSRA-build-diagnostics
           path: |
             build-diagnostics.log
+            /tmp/yusra-apk-certificate.txt
             ${{ steps.locate.outputs.root }}/app/build/reports/**
             ${{ steps.locate.outputs.root }}/app/build/outputs/logs/**
           if-no-files-found: warn

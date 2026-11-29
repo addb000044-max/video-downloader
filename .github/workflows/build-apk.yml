@@ -44,29 +44,51 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Restore stable debug signing key
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: yusra-debug-keystore-v1
-
-      - name: Create debug signing key if missing
+      - name: Set Android user directory and restore stable debug signing key
         shell: bash
         run: |
           set -Eeuo pipefail
-          mkdir -p "$HOME/.android"
-          if [[ ! -f "$HOME/.android/debug.keystore" ]]; then
+          # AGP on this runner resolves its default debug key under $ANDROID_USER_HOME/.android.
+          echo "ANDROID_USER_HOME=$HOME/.config" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_HOME=$HOME" >> "$GITHUB_ENV"
+
+      - name: Restore stable debug signing key
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.config/.android/debug.keystore
+            ~/.android/debug.keystore
+          key: yusra-debug-keystore-v3
+
+      - name: Create or restore stable Android debug signing key
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          EXPECTED_KEY="$HOME/.config/.android/debug.keystore"
+          mkdir -p "$(dirname "$EXPECTED_KEY")" "$HOME/.android"
+
+          # The exact path reported by Gradle signingReport is created first.
+          if [[ ! -s "$EXPECTED_KEY" ]]; then
             keytool -genkeypair -v \
-              -keystore "$HOME/.android/debug.keystore" \
+              -keystore "$EXPECTED_KEY" \
               -storepass android \
-              -alias androiddebugkey \
+              -alias AndroidDebugKey \
               -keypass android \
               -keyalg RSA \
               -keysize 2048 \
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
           fi
-          echo "Stable debug keystore is ready. This key is for debug/testing builds only."
+
+          # Also copy to the conventional Android debug-key location.
+          cp -f "$EXPECTED_KEY" "$HOME/.android/debug.keystore"
+          keytool -list -keystore "$EXPECTED_KEY" -storepass android -alias AndroidDebugKey >/dev/null
+
+          echo "===== DEBUG CERTIFICATE FINGERPRINTS (KEYSTORE) ====="
+          keytool -list -v -keystore "$EXPECTED_KEY" -storepass android -alias AndroidDebugKey \
+            | tee /tmp/yusra-debug-key-fingerprints.txt
+          echo "Debug keystore exists and is readable: $EXPECTED_KEY"
+          echo "This key is for debug builds/testing only; do not use it as a production release key."
 
       - name: Record Java and runner environment
         if: always()
@@ -231,17 +253,44 @@ jobs:
             echo "ERROR: APK not found; cannot extract certificate fingerprints."
             exit 1
           fi
-          echo "===== FINGERPRINTS OF THE ACTUAL APK ====="
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
+          APKSIGNER="$(command -v apksigner || true)"
+          if [[ -z "$APKSIGNER" ]]; then
+            for candidate_root in "$SDK_ROOT" "$ANDROID_HOME" /usr/local/lib/android/sdk /opt/android-sdk; do
+              if [[ -n "$candidate_root" && -d "$candidate_root/build-tools" ]]; then
+                APKSIGNER="$(find "$candidate_root/build-tools" -type f -name apksigner -print | sort -V | tail -1)"
+                [[ -n "$APKSIGNER" ]] && break
+              fi
+            done
+          fi
+          if [[ -z "$APKSIGNER" || ! -x "$APKSIGNER" ]]; then
+            echo "ERROR: apksigner was not found. SDK_ROOT=$SDK_ROOT"
+            find "${SDK_ROOT}/build-tools" -maxdepth 2 -type f -name '*apksigner*' -print 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "===== FINGERPRINTS OF THE ACTUAL APK (APKSIGNER) ====="
           echo "APK: $APK_PATH"
-          keytool -printcert -jarfile "$APK_PATH" | tee /tmp/yusra-apk-certificate.txt
-          SHA1="$(awk -F': ' '/SHA1:/{print $2; exit}' /tmp/yusra-apk-certificate.txt)"
-          SHA256="$(awk -F': ' '/SHA256:/{print $2; exit}' /tmp/yusra-apk-certificate.txt)"
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH" 2>&1 | tee /tmp/yusra-apksigner-certificate.txt
+
+          RAW_SHA1="$(sed -nE 's/.*certificate SHA-1 digest: ([[:xdigit:]]+).*/\1/p' /tmp/yusra-apksigner-certificate.txt | head -1)"
+          RAW_SHA256="$(sed -nE 's/.*certificate SHA-256 digest: ([[:xdigit:]]+).*/\1/p' /tmp/yusra-apksigner-certificate.txt | head -1)"
+          if [[ -z "$RAW_SHA1" || -z "$RAW_SHA256" ]]; then
+            echo "ERROR: Could not parse SHA-1/SHA-256 from apksigner output."
+            exit 1
+          fi
+          format_digest() { printf '%s' "$1" | sed 's/../&:/g; s/:$//' | tr '[:lower:]' '[:upper:]'; }
+          SHA1="$(format_digest "$RAW_SHA1")"
+          SHA256="$(format_digest "$RAW_SHA256")"
+
           {
             echo "### Android signing fingerprints"
             echo "**APK:** \`$APK_PATH\`"
             echo "**SHA-1:** \`$SHA1\`"
             echo "**SHA-256:** \`$SHA256\`"
-            echo "Copy these values into Firebase Project settings → Your apps → Android app → Add fingerprint."
+            echo "These are extracted from the APK's actual signing certificate using apksigner."
+            echo "Copy them into Firebase Project settings → Your apps → Android app → Add fingerprint."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Debug APK
@@ -286,6 +335,8 @@ jobs:
           path: |
             build-diagnostics.log
             /tmp/yusra-apk-certificate.txt
+            /tmp/yusra-apksigner-certificate.txt
+            /tmp/yusra-debug-key-fingerprints.txt
             ${{ steps.locate.outputs.root }}/app/build/reports/**
             ${{ steps.locate.outputs.root }}/app/build/outputs/logs/**
           if-no-files-found: warn

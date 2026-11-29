@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v5
 
       - name: Set up Java 17
@@ -26,8 +26,70 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Use the runner's installed command-line tools directly. Avoid the
-      # setup-android action because this workflow must not request legacy "tools".
+      # Resolve the actual Android project, whether it is at repository root,
+      # in a subfolder, or inside a ZIP committed to the repository.
+      - name: Locate and extract YUSRA source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          REPO="$GITHUB_WORKSPACE"
+          PROJECT=""
+
+          is_android_project() {
+            local dir="$1"
+            [[ -s "$dir/settings.gradle.kts" && -s "$dir/build.gradle.kts" && -s "$dir/app/build.gradle.kts" ]]
+          }
+
+          if is_android_project "$REPO"; then
+            PROJECT="$REPO"
+          else
+            while IFS= read -r -d '' candidate; do
+              candidate="$(dirname "$candidate")"
+              if is_android_project "$candidate"; then
+                PROJECT="$candidate"
+                break
+              fi
+            done < <(find "$REPO" -mindepth 2 -maxdepth 6 -type f -name settings.gradle.kts -not -path '*/.git/*' -print0)
+          fi
+
+          if [[ -z "$PROJECT" ]]; then
+            mapfile -d '' ARCHIVES < <(find "$REPO" -maxdepth 5 -type f -iname '*.zip' -not -path '*/.git/*' -print0 | sort -z)
+            if (( ${#ARCHIVES[@]} == 0 )); then
+              echo 'No Android project directory or source ZIP found.' >&2
+              find "$REPO" -maxdepth 4 -type f | sort | head -200 >&2 || true
+              exit 1
+            fi
+            EXTRACT_BASE="$RUNNER_TEMP/yusra-source"
+            mkdir -p "$EXTRACT_BASE"
+            for archive in "${ARCHIVES[@]}"; do
+              echo "Inspecting source archive: $archive"
+              DEST="$EXTRACT_BASE/$(basename "${archive%.zip}")"
+              mkdir -p "$DEST"
+              if ! unzip -q -o "$archive" -d "$DEST"; then
+                echo "Skipping invalid ZIP: $archive" >&2
+                continue
+              fi
+              while IFS= read -r -d '' candidate_settings; do
+                candidate="$(dirname "$candidate_settings")"
+                if is_android_project "$candidate"; then
+                  PROJECT="$candidate"
+                  break 2
+                fi
+              done < <(find "$DEST" -type f -name settings.gradle.kts -print0)
+            done
+          fi
+
+          if [[ -z "$PROJECT" ]]; then
+            echo 'Could not locate a complete YUSRA Gradle project.' >&2
+            find "$REPO" "$RUNNER_TEMP/yusra-source" -maxdepth 6 -type f \( -name settings.gradle.kts -o -name build.gradle.kts \) -print 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "Resolved YUSRA project directory: $PROJECT"
+          echo "YUSRA_PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
+          echo 'Project root contents:'
+          ls -la "$PROJECT"
+
       - name: Locate Android SDK command-line tools
         shell: bash
         run: |
@@ -40,14 +102,13 @@ jobs:
           SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
           if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
             echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
-            find "$SDK_ROOT" -maxdepth 5 -type f -name sdkmanager -print || true
+            find "$SDK_ROOT" -maxdepth 6 -type f -name sdkmanager -print || true
             exit 1
           fi
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_USER_HOME=$RUNNER_TEMP/.android-user" >> "$GITHUB_ENV"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
           echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
           echo "Using SDK manager: $SDKMANAGER"
 
@@ -56,7 +117,6 @@ jobs:
         run: |
           set -Eeuo pipefail
           mkdir -p "$ANDROID_USER_HOME"
-          # Accept licenses; tolerate only yes being closed after sdkmanager exits.
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
           "$SDKMANAGER" \
             'platform-tools' \
@@ -65,18 +125,20 @@ jobs:
             'ndk;26.1.10909125'
 
       - name: Verify Android project configuration (Firebase-free)
+        working-directory: ${{ env.YUSRA_PROJECT_DIR }}
         shell: bash
         run: |
           set -Eeuo pipefail
           for f in settings.gradle.kts build.gradle.kts app/build.gradle.kts; do
-            if [[ ! -s "$f" ]]; then echo "CHECK FAILED: missing or empty $f" >&2; exit 1; fi
+            [[ -s "$f" ]] || { echo "CHECK FAILED: missing or empty $f in $PWD" >&2; exit 1; }
           done
           grep -Fq 'compileSdk = 35' app/build.gradle.kts || { echo 'CHECK FAILED: compileSdk must be 35' >&2; exit 1; }
           grep -Fq 'armeabi-v7a' app/build.gradle.kts || { echo 'CHECK FAILED: armeabi-v7a ABI filter missing' >&2; exit 1; }
           grep -Fq 'version "8.6.1"' build.gradle.kts || { echo 'CHECK FAILED: Android Gradle Plugin must be 8.6.1' >&2; exit 1; }
-          echo 'Project configuration checks passed.'
+          echo "Project checks passed at $PWD"
 
       - name: Verify Firebase is not required
+        working-directory: ${{ env.YUSRA_PROJECT_DIR }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -88,18 +150,18 @@ jobs:
             echo 'Unexpected Firebase Gradle dependency/plugin found.' >&2
             exit 1
           fi
-          echo 'Firebase-free configuration verified; no google-services.json is needed.'
+          echo 'Firebase-free project verified.'
 
       - name: Build debug APK
+        working-directory: ${{ env.YUSRA_PROJECT_DIR }}
         shell: bash
         run: |
           set -Eeuo pipefail
-          unset ANDROID_SDK_HOME || true
           gradle --no-daemon --stacktrace :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: YUSRA-armv7-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.YUSRA_PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

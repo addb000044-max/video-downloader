@@ -28,10 +28,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # This action installs command-line tools and adds sdkmanager to PATH.
-      # Do not assume it is directly under $ANDROID_HOME/cmdline-tools.
+      # Skips setup-android's obsolete default "tools" package.
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: ''
 
       - name: Install required Android SDK packages
         shell: bash
@@ -39,19 +40,25 @@ jobs:
           set -euo pipefail
           echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
           echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<unset>}"
+
           if ! command -v sdkmanager >/dev/null 2>&1; then
             echo "sdkmanager is not on PATH. Searching common SDK locations..." >&2
-            find /usr/local/lib/android /opt/android-sdk "$HOME" -type f -name sdkmanager -print 2>/dev/null | head -30 || true
+            find /usr/local/lib/android /opt/android-sdk "$HOME" \
+              -type f -name sdkmanager -print 2>/dev/null | head -30 || true
             exit 1
           fi
+
           SDKMANAGER="$(command -v sdkmanager)"
           echo "Using sdkmanager: $SDKMANAGER"
+
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [ -z "$SDK_ROOT" ]; then
             SDK_ROOT="$(dirname "$(dirname "$(dirname "$(dirname "$SDKMANAGER")")")")"
           fi
           echo "Using Android SDK root: $SDK_ROOT"
+
           yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+
           "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
             'platform-tools' \
             'platforms;android-34' \
@@ -68,11 +75,31 @@ jobs:
         run: |
           set -euo pipefail
           echo "Project root: $GITHUB_WORKSPACE"
-          test -f settings.gradle.kts || { echo 'Missing settings.gradle.kts'; exit 1; }
-          test -f build.gradle.kts || { echo 'Missing root build.gradle.kts'; exit 1; }
-          test -f app/build.gradle.kts || { echo 'Missing app/build.gradle.kts'; exit 1; }
-          test -f app/google-services.json || { echo 'Missing app/google-services.json'; exit 1; }
-          grep -q 'armeabi-v7a' app/build.gradle.kts || { echo 'armeabi-v7a is not configured'; exit 1; }
+
+          test -f settings.gradle.kts || {
+            echo 'Missing settings.gradle.kts'
+            exit 1
+          }
+
+          test -f build.gradle.kts || {
+            echo 'Missing root build.gradle.kts'
+            exit 1
+          }
+
+          test -f app/build.gradle.kts || {
+            echo 'Missing app/build.gradle.kts'
+            exit 1
+          }
+
+          test -f app/google-services.json || {
+            echo 'Missing app/google-services.json'
+            exit 1
+          }
+
+          grep -q 'armeabi-v7a' app/build.gradle.kts || {
+            echo 'armeabi-v7a is not configured'
+            exit 1
+          }
 
       - name: Build APK
         shell: bash
@@ -89,10 +116,22 @@ jobs:
         run: |
           set -euo pipefail
           APK='app/build/outputs/apk/debug/app-debug.apk'
-          test -s "$APK" || { echo "APK was not generated: $APK"; exit 1; }
+
+          test -s "$APK" || {
+            echo "APK was not generated: $APK"
+            exit 1
+          }
+
           echo "APK size: $(du -h "$APK" | cut -f1)"
-          mapfile -t ABIS < <(unzip -Z1 "$APK" | awk -F/ '$1 == "lib" && NF >= 3 {print $2}' | sort -u)
+
+          mapfile -t ABIS < <(
+            unzip -Z1 "$APK" |
+            awk -F/ '$1 == "lib" && NF >= 3 {print $2}' |
+            sort -u
+          )
+
           printf 'Native ABIs: %s\n' "${ABIS[*]:-(no native libraries)}"
+
           for ABI in "${ABIS[@]}"; do
             if [ "$ABI" != 'armeabi-v7a' ]; then
               echo "Unexpected ABI packaged: $ABI" >&2
